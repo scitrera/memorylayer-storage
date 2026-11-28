@@ -617,8 +617,8 @@ func (g *Gateway) Finalize(ctx context.Context, ref string) (ObjectInfo, error) 
 // StagingGC reclaims the slots left behind by minted-but-never-finalized
 // uploads. MintRef writes a PENDING blob_ref row plus a staging object; if the
 // client never calls Finalize, both leak forever. StagingGC sweeps pending
-// rows older than TTL — deleting their staging bytes (best-effort) and the
-// pending row — while preserving any pending ref younger than TTL (whose
+// rows older than TTL — aborting multipart uploads, deleting staging bytes,
+// then removing the pending row — while preserving any pending ref younger than TTL (whose
 // upload may still be in flight). It mirrors casstore's ChunkedGC: a Loop for
 // a daemon and RunOnce for an admin/maintenance invocation, both leader-only.
 type StagingGC struct {
@@ -650,13 +650,12 @@ type StagingGCResult struct {
 	// SlotsReclaimed is the count of pending refs whose row was removed.
 	SlotsReclaimed int
 	// StagingDeleteErrors is the count of staging-object deletes that failed
-	// (the pending row is still removed; the orphaned staged bytes are left for
-	// the staging store's own lifecycle policy).
+	// (the pending row is retained so the next sweep can retry cleanup).
 	StagingDeleteErrors int
 }
 
 // RunOnce sweeps once: it finds pending refs older than TTL, deletes their
-// staging bytes (best-effort) and pending rows, and returns a summary. Safe to
+// staging bytes and then pending rows, retaining failed cleanup for retry. Safe to
 // invoke from an admin/maintenance entrypoint. If staging is not configured it
 // is a no-op.
 func (g *StagingGC) RunOnce(ctx context.Context) (StagingGCResult, error) {

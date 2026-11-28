@@ -777,9 +777,6 @@ func (s *Server) stage(w http.ResponseWriter, r *http.Request) {
 	if upload.PartSize != 0 {
 		ttl = time.Until(time.Unix(c.Expiry, 0))
 	}
-	if remaining := time.Until(time.Unix(c.Expiry, 0)); remaining < ttl {
-		ttl = remaining
-	}
 	staged, err := vr.gw.MintRefWithOptions(r.Context(), vr.ref, gateway.MintOptions{
 		ContentType: c.ContentType,
 		MaxSize:     ceiling,

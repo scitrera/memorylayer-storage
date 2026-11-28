@@ -10,12 +10,14 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/scitrera/memorylayer-storage/blobgw-edge/capability"
 	"github.com/scitrera/memorylayer-storage/blobgw-edge/edge"
 	"github.com/scitrera/memorylayer-storage/blobgw/gateway"
+	"github.com/scitrera/memorylayer-storage/casstore/snapshot"
 )
 
 // mintStagedCap mints a STAGE or FINALIZE capability directly through the minter
@@ -365,5 +367,64 @@ func TestEdgeMultipartRejectsInvalidSizeBeforeMint(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("invalid body returned %d", resp.StatusCode)
 		}
+	}
+}
+
+// Multipart staging uses service-bound authority for a full upload window.
+// Its part URLs never outlive that authority; ordinary staging keeps its TTL.
+type lifetimeStage struct {
+	*gateway.MemoryStagingStore
+	ttl time.Duration
+}
+
+func (s *lifetimeStage) PresignMultipart(_ context.Context, key string, size, partSize int64, ttl time.Duration) (*gateway.MultipartState, []gateway.UploadPart, time.Time, error) {
+	s.ttl = ttl
+	return &gateway.MultipartState{UploadID: "synthetic", Size: size, PartSize: partSize}, []gateway.UploadPart{{Number: 1, Size: size, URL: "mem://" + key}}, time.Now().Add(ttl), nil
+}
+func (*lifetimeStage) CompleteMultipart(context.Context, string, gateway.MultipartState) error {
+	return nil
+}
+func (*lifetimeStage) AbortMultipart(context.Context, string, gateway.MultipartState) error {
+	return nil
+}
+func TestEdge_MultipartServiceBoundLifetime(t *testing.T) {
+	h := newHarness(t, edge.Config{}, edge.Deps{})
+	upstream, err := snapshot.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := &lifetimeStage{MemoryStagingStore: gateway.NewMemoryStagingStore()}
+	router := gateway.NewTenantRouter(upstream, h.ltr.Chunks, h.ltr.Dedup, h.ltr.Refs, stage, 1<<20)
+	srv := httptest.NewServer(edge.New(router, h.minter, h.verifier, edge.Deps{Identity: edge.HeaderIdentityProvider{}}, edge.Config{Audience: audience}).Handler())
+	defer srv.Close()
+	h.srv = srv
+	tok, claims, status := h.mintRaw(t, "acme", "connectors", map[string]any{"op": "STAGE", "ref": "multipart/test", "require_auth": true, "ttl_seconds": 3600, "max_size": 8 << 20})
+	if status != http.StatusOK {
+		t.Fatalf("mint: %d", status)
+	}
+	for _, subject := range []string{"", "other", "connectors"} {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/staged/multipart/test?cap="+tok, bytes.NewBufferString(`{"size":8388608,"part_size":16777216}`))
+		req.Header.Set("X-Auth-Tenant-ID", "acme")
+		req.Header.Set("X-Scitrera-User", subject)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if subject != "connectors" {
+			if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("unbound stage accepted: %d", resp.StatusCode)
+			}
+		} else if resp.StatusCode != http.StatusOK {
+			t.Fatalf("bound stage: %d", resp.StatusCode)
+		}
+	}
+	if stage.ttl < 59*time.Minute || stage.ttl > time.Hour || time.Now().Add(stage.ttl).After(time.Unix(claims.Expiry, 0).Add(time.Second)) {
+		t.Fatalf("part lifetime: %v", stage.ttl)
+	}
+	singleTok := h.mintStagedCap(t, "acme", "connectors", capability.OpStage, "single/test", "", "", 0)
+	single, status := h.postStaged(t, "single/test", singleTok)
+	if status != http.StatusOK || time.Until(single.ExpiresAt) < 14*time.Minute {
+		t.Fatalf("single upload TTL changed: %d %+v", status, single)
 	}
 }
