@@ -108,6 +108,7 @@ CREATE INDEX IF NOT EXISTS blob_ref_by_prefix ON blob_ref (domain, ref text_patt
 ALTER TABLE blob_ref ADD COLUMN IF NOT EXISTS user_meta     JSONB;
 ALTER TABLE blob_ref ADD COLUMN IF NOT EXISTS expected_hash TEXT;
 ALTER TABLE blob_ref ADD COLUMN IF NOT EXISTS expected_size BIGINT;
+ALTER TABLE blob_ref ADD COLUMN IF NOT EXISTS multipart JSONB;
 
 -- Pack reclamation lifecycle (snapshot.PackState). A pack with no packs row is
 -- treated as 'stored', so this is a pure forward migration: existing packs keep
@@ -369,14 +370,14 @@ func (s *Store) Put(ctx context.Context, info gateway.ObjectInfo) (rerr error) {
 		return gateway.ErrInvalidRef
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO blob_ref (domain, ref, content_hash, size_b, content_type, version, pending, staging_key, created_at, user_meta, expected_hash, expected_size)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		`INSERT INTO blob_ref (domain, ref, content_hash, size_b, content_type, version, pending, staging_key, created_at, user_meta, expected_hash, expected_size, multipart)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 		 ON CONFLICT (domain, ref) DO UPDATE SET
 		   content_hash=EXCLUDED.content_hash, size_b=EXCLUDED.size_b, content_type=EXCLUDED.content_type,
 		   version=EXCLUDED.version, pending=EXCLUDED.pending, staging_key=EXCLUDED.staging_key, created_at=EXCLUDED.created_at,
-		   user_meta=EXCLUDED.user_meta, expected_hash=EXCLUDED.expected_hash, expected_size=EXCLUDED.expected_size`,
+		   user_meta=EXCLUDED.user_meta, expected_hash=EXCLUDED.expected_hash, expected_size=EXCLUDED.expected_size, multipart=EXCLUDED.multipart`,
 		info.Domain, info.Ref, info.ContentHash, info.Size, info.ContentType, info.Version, info.Pending, info.StagingKey, info.CreatedAt.UTC(),
-		encodeUserMeta(info.UserMeta), nullableHash(info.ExpectedHash), nullableSize(info.ExpectedSize))
+		encodeUserMeta(info.UserMeta), nullableHash(info.ExpectedHash), nullableSize(info.ExpectedSize), encodeMultipart(info.Multipart))
 	if err != nil {
 		return fmt.Errorf("pgindex: ref put: %w", err)
 	}
@@ -524,7 +525,7 @@ func (s *Store) ListStalePending(ctx context.Context, domain string, olderThan t
 // scanObjectInfo reads them. Centralizing it keeps every read path (Get / List /
 // ListPage / ListStalePending) and the scan in lockstep, so a column added in
 // one place can't drift out of sync with the scan in another.
-const blobRefColumns = `domain, ref, content_hash, size_b, content_type, version, pending, staging_key, created_at, user_meta, expected_hash, expected_size`
+const blobRefColumns = `domain, ref, content_hash, size_b, content_type, version, pending, staging_key, created_at, user_meta, expected_hash, expected_size, multipart`
 
 // rowScanner is the subset of *sql.Row / *sql.Rows that scanObjectInfo needs, so
 // the single-row (QueryRowContext) and multi-row (rows.Next loop) read paths
@@ -541,12 +542,17 @@ type rowScanner interface {
 // ListPage, and ListStalePending.
 func scanObjectInfo(sc rowScanner) (gateway.ObjectInfo, error) {
 	var info gateway.ObjectInfo
-	var um []byte
+	var um, mp []byte
 	var eh sql.NullString
 	var es sql.NullInt64
 	if err := sc.Scan(&info.Domain, &info.Ref, &info.ContentHash, &info.Size,
-		&info.ContentType, &info.Version, &info.Pending, &info.StagingKey, &info.CreatedAt, &um, &eh, &es); err != nil {
+		&info.ContentType, &info.Version, &info.Pending, &info.StagingKey, &info.CreatedAt, &um, &eh, &es, &mp); err != nil {
 		return gateway.ObjectInfo{}, err
+	}
+	if len(mp) > 0 {
+		if err := json.Unmarshal(mp, &info.Multipart); err != nil {
+			return gateway.ObjectInfo{}, err
+		}
 	}
 	if err := applyExtraCols(&info, um, eh, es); err != nil {
 		return gateway.ObjectInfo{}, err
@@ -630,4 +636,12 @@ func applyExtraCols(info *gateway.ObjectInfo, userMeta []byte, expectedHash sql.
 		info.ExpectedSize = expectedSize.Int64
 	}
 	return nil
+}
+
+func encodeMultipart(state *gateway.MultipartState) any {
+	if state == nil {
+		return nil
+	}
+	b, _ := json.Marshal(state)
+	return string(b)
 }

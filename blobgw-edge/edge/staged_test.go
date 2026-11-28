@@ -344,3 +344,26 @@ func TestEdge_StagingGCReclaims(t *testing.T) {
 		t.Errorf("fresh pending reclaimed prematurely: %d", res2.SlotsReclaimed)
 	}
 }
+
+func TestEdgeMultipartRejectsInvalidSizeBeforeMint(t *testing.T) {
+	h := newHarness(t, edge.Config{MaxObjectSize: 64 << 20}, edge.Deps{})
+	token := h.mintStagedCap(t, "acme", "alice", capability.OpStage, "mp", "application/pdf", "", 32<<20)
+	for _, body := range []string{
+		`{"size":33554433,"part_size":16777216}`,
+		`{"size":0,"part_size":16777216}`,
+		`{"size":100,"part_size":1}`,
+		`{"size":-1}`,
+		`{"size":33554433}`,
+		`{"size":"invalid","part_size":16777216}`,
+	} {
+		req, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/staged/mp?cap="+token, bytes.NewBufferString(body))
+		resp, err := h.srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid body returned %d", resp.StatusCode)
+		}
+	}
+}

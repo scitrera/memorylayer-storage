@@ -73,8 +73,9 @@ type ObjectInfo struct {
 
 	// Pending is true for a minted-but-not-finalized ref; StagingKey is where
 	// its bytes are being uploaded. Both are cleared on Finalize.
-	Pending    bool   `json:"pending,omitempty"`
-	StagingKey string `json:"staging_key,omitempty"`
+	Pending    bool            `json:"pending,omitempty"`
+	StagingKey string          `json:"staging_key,omitempty"`
+	Multipart  *MultipartState `json:"multipart,omitempty"`
 
 	// ExpectedHash/ExpectedSize are the OPTIONAL finalize integrity gate captured
 	// at mint time (MintRefWithMeta). On Finalize, the staged bytes' computed
@@ -343,6 +344,15 @@ func (g *Gateway) Head(ctx context.Context, ref string) (ObjectInfo, error) {
 // Chunks/packs are not deleted here — GC reclaims any that become unreferenced
 // (and purges their dedup-index entries). Deleting an absent ref is a no-op.
 func (g *Gateway) Delete(ctx context.Context, ref string) error {
+	info, ok, err := g.refs.Get(ctx, g.domain, ref)
+	if err != nil {
+		return err
+	}
+	if ok && info.Pending && info.StagingKey != "" && g.stage != nil {
+		if err := cleanupStaging(ctx, g.stage, info); err != nil {
+			return err
+		}
+	}
 	key := g.key(ref)
 	versions, err := g.store.List(ctx, key)
 	if err != nil && !errors.Is(err, snapshot.ErrNoSnapshot) {
@@ -417,10 +427,11 @@ func (g *Gateway) DeletePrefix(ctx context.Context, prefix string) (int, error) 
 
 // StagedUpload is returned by MintRef: where and how the client should upload.
 type StagedUpload struct {
-	Ref        string    `json:"ref"`
-	UploadURL  string    `json:"upload_url"`
-	StagingKey string    `json:"staging_key"`
-	ExpiresAt  time.Time `json:"expires_at"`
+	Ref        string       `json:"ref"`
+	UploadURL  string       `json:"upload_url"`
+	StagingKey string       `json:"staging_key"`
+	ExpiresAt  time.Time    `json:"expires_at"`
+	Parts      []UploadPart `json:"parts,omitempty"`
 }
 
 // MintRef begins a stage-then-finalize upload. It mints a ref (if the caller
@@ -440,6 +451,7 @@ func (g *Gateway) MintRef(ctx context.Context, ref, contentType string, maxSize 
 // Finalize): a staged upload whose computed sha256/size disagrees is rejected
 // with ErrIntegrity instead of finalizing corrupt content.
 type MintOptions struct {
+	PartSize     int64             // opt-in multipart staging; requires ExpectedSize
 	ContentType  string            // object Content-Type carried into the manifest
 	UserMeta     map[string]string // durable user metadata applied at Finalize
 	MaxSize      int64             // presign upper bound (0 = unbounded)
@@ -474,7 +486,23 @@ func (g *Gateway) MintRefWithOptions(ctx context.Context, ref string, opts MintO
 		ref = newID("ref")
 	}
 	stagingKey := g.domain + "/staging/" + ref + "/" + newID("up")
-	url, exp, err := g.stage.PresignPut(ctx, stagingKey, opts.MaxSize, opts.TTL)
+	var url string
+	var exp time.Time
+	var parts []UploadPart
+	var state *MultipartState
+	var err error
+	if opts.PartSize != 0 {
+		if err = ValidateMultipart(opts.ExpectedSize, opts.PartSize, opts.MaxSize); err != nil {
+			return StagedUpload{}, err
+		}
+		mp, ok := g.stage.(MultipartStagingStore)
+		if !ok {
+			return StagedUpload{}, errors.New("blobgw: multipart staging not supported")
+		}
+		state, parts, exp, err = mp.PresignMultipart(ctx, stagingKey, opts.ExpectedSize, opts.PartSize, opts.TTL)
+	} else {
+		url, exp, err = g.stage.PresignPut(ctx, stagingKey, opts.MaxSize, opts.TTL)
+	}
 	if err != nil {
 		return StagedUpload{}, fmt.Errorf("blobgw mint %q: presign: %w", ref, err)
 	}
@@ -485,14 +513,18 @@ func (g *Gateway) MintRefWithOptions(ctx context.Context, ref string, opts MintO
 		CreatedAt:    g.now().UTC(),
 		Pending:      true,
 		StagingKey:   stagingKey,
+		Multipart:    state,
 		UserMeta:     cloneMeta(opts.UserMeta),
 		ExpectedHash: opts.ExpectedHash,
 		ExpectedSize: opts.ExpectedSize,
 	}
 	if err := g.refs.Put(ctx, pending); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_ = cleanupStaging(cleanupCtx, g.stage, pending)
 		return StagedUpload{}, fmt.Errorf("blobgw mint %q: ref store: %w", ref, err)
 	}
-	return StagedUpload{Ref: ref, UploadURL: url, StagingKey: stagingKey, ExpiresAt: exp}, nil
+	return StagedUpload{Ref: ref, UploadURL: url, StagingKey: stagingKey, ExpiresAt: exp, Parts: parts}, nil
 }
 
 // Finalize reads the staged bytes for ref, chunks+dedups them into casstore,
@@ -517,6 +549,15 @@ func (g *Gateway) Finalize(ctx context.Context, ref string) (ObjectInfo, error) 
 		return ObjectInfo{}, ErrNotStaged
 	}
 
+	if info.Multipart != nil {
+		mp, ok := g.stage.(MultipartStagingStore)
+		if !ok {
+			return ObjectInfo{}, errors.New("blobgw: multipart staging not supported")
+		}
+		if err := mp.CompleteMultipart(ctx, info.StagingKey, *info.Multipart); err != nil {
+			return ObjectInfo{}, err
+		}
+	}
 	rc, err := g.stage.Open(ctx, info.StagingKey)
 	if err != nil {
 		return ObjectInfo{}, fmt.Errorf("blobgw finalize %q: open staging: %w", ref, err)
@@ -637,10 +678,11 @@ func (g *StagingGC) RunOnce(ctx context.Context) (StagingGCResult, error) {
 		// linger, nothing references them anymore; the reverse would re-expose
 		// a half-reclaimed slot.
 		if info.StagingKey != "" {
-			if err := g.stage.Delete(ctx, info.StagingKey); err != nil {
+			if err := cleanupStaging(ctx, g.stage, info); err != nil {
 				res.StagingDeleteErrors++
 				g.logger.WarnContext(ctx, "blobgw: staging gc: delete staging object",
 					"domain", g.domain, "ref", info.Ref, "staging_key", info.StagingKey, "err", err)
+				continue // retain state so abort/cleanup is retried on the next sweep
 			}
 		}
 		if err := g.refs.Delete(ctx, g.domain, info.Ref); err != nil {

@@ -357,6 +357,7 @@ func TestPgIndex_PendingMetaPersistsAcrossRestart(t *testing.T) {
 		UserMeta:     map[string]string{"author": "alice", "etag": "deadbeef"},
 		ExpectedHash: "abc123",
 		ExpectedSize: 4096,
+		Multipart:    &gateway.MultipartState{UploadID: "synthetic-mpu", Size: 4096, PartSize: 16 << 20},
 	}
 	if err := store1.Put(ctx, want); err != nil {
 		t.Fatalf("Put pending: %v", err)
@@ -373,6 +374,9 @@ func TestPgIndex_PendingMetaPersistsAcrossRestart(t *testing.T) {
 	got, ok, err := store2.Get(ctx, domain, "pending/obj")
 	if err != nil || !ok {
 		t.Fatalf("Get after restart: ok=%v err=%v", ok, err)
+	}
+	if got.Multipart == nil || *got.Multipart != *want.Multipart {
+		t.Fatalf("multipart state lost: %+v", got.Multipart)
 	}
 	if !got.Pending {
 		t.Error("row lost its pending flag across restart")

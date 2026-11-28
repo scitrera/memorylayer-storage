@@ -755,16 +755,42 @@ func (s *Server) stage(w http.ResponseWriter, r *http.Request) {
 		vr.deny(http.StatusInsufficientStorage, "quota exceeded")
 		return
 	}
+	var upload struct {
+		Size     int64 `json:"size"`
+		PartSize int64 `json:"part_size"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(vr.w, r.Body, 4096)).Decode(&upload); err != nil && err != io.EOF {
+		vr.deny(http.StatusBadRequest, "invalid staging request")
+		return
+	}
+	if upload.Size < 0 || (ceiling > 0 && upload.Size > ceiling) {
+		vr.deny(http.StatusBadRequest, "invalid upload size")
+		return
+	}
+	if upload.PartSize != 0 {
+		if err := gateway.ValidateMultipart(upload.Size, upload.PartSize, ceiling); err != nil {
+			vr.deny(http.StatusBadRequest, "invalid multipart size or part size")
+			return
+		}
+	}
 	ttl := s.cfg.DefaultTTL
+	if upload.PartSize != 0 {
+		ttl = time.Until(time.Unix(c.Expiry, 0))
+	}
+	if remaining := time.Until(time.Unix(c.Expiry, 0)); remaining < ttl {
+		ttl = remaining
+	}
 	staged, err := vr.gw.MintRefWithOptions(r.Context(), vr.ref, gateway.MintOptions{
 		ContentType: c.ContentType,
 		MaxSize:     ceiling,
 		TTL:         ttl,
 		// Arm the finalize integrity gate with the capability's content hash so a
 		// staged upload whose bytes disagree is rejected at Finalize (mirrors the
-		// handlePut ContentHash binding for the direct path). ExpectedSize is left
-		// unset (0): the capability carries no exact size, only a ceiling.
+		// handlePut ContentHash binding for the direct path). An optional exact
+		// size must fit the capability ceiling; multipart requires that size.
 		ExpectedHash: c.ContentHash,
+		ExpectedSize: upload.Size,
+		PartSize:     upload.PartSize,
 	})
 	if err != nil {
 		s.gatewayErr(vr.w, r, c, vr.liveSub, vr.ref, err)

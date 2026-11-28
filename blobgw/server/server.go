@@ -663,6 +663,7 @@ type deletePrefixResponse struct {
 }
 
 type mintRequest struct {
+	PartSize    int64  `json:"part_size,omitempty"`
 	Ref         string `json:"ref,omitempty"`
 	ContentType string `json:"content_type,omitempty"`
 	MaxSize     int64  `json:"max_size,omitempty"`
@@ -690,6 +691,7 @@ func (s *server) mint(w http.ResponseWriter, r *http.Request) {
 		TTL:          ttl,
 		ExpectedHash: req.ContentHash,
 		ExpectedSize: req.Size,
+		PartSize:     req.PartSize,
 	})
 	if err != nil {
 		writeErr(w, err)

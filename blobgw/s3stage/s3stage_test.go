@@ -7,10 +7,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,5 +127,124 @@ func TestS3Stage_PresignOpenDelete(t *testing.T) {
 	}
 	if _, err := store.Open(ctx, key); err == nil {
 		t.Error("Open after Delete should fail")
+	}
+}
+
+// Exercise the browser's exact raw-Blob request shape against a real local S3
+// implementation. No whole-file buffering or customer content is involved.
+func TestS3Stage_MultipartLargeAndRestart(t *testing.T) {
+	cfg := testConfig(t)
+	ensureBucket(t, cfg)
+	ctx := context.Background()
+	store, err := s3stage.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "multipart-test/" + randHex(t, 8)
+	const size = int64(130128282) // about 124.1 MiB; exceeds CDN single-request limit
+	const chunk = int64(16 << 20)
+	state, parts, _, err := store.PresignMultipart(ctx, key, size, chunk, 15*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.AbortMultipart(ctx, key, *state)
+	defer store.Delete(ctx, key)
+	if len(parts) != 8 {
+		t.Fatalf("part count %d", len(parts))
+	}
+	var total int64
+	for i, part := range parts {
+		if part.Offset != total || part.Size > chunk || part.Number != i+1 {
+			t.Fatal("invalid part plan")
+		}
+		// A fresh Store simulates restart; all required identity lives in state.
+		restarted, err := s3stage.New(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == len(parts)-1 && restarted.CompleteMultipart(ctx, key, *state) == nil {
+			t.Fatal("completed while last part missing")
+		}
+		req, _ := http.NewRequest(http.MethodPut, part.URL, io.LimitReader(zeroReader{}, part.Size))
+		req.ContentLength = part.Size
+		for k, v := range part.Headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		resp.Body.Close()
+		if resp.StatusCode/100 != 2 {
+			t.Fatalf("part %d status %d: %s", part.Number, resp.StatusCode, body)
+		}
+		total += part.Size
+	}
+	if total != size {
+		t.Fatal("inexact total")
+	}
+	restarted, _ := s3stage.New(ctx, cfg)
+	if err := restarted.CompleteMultipart(ctx, key, *state); err != nil {
+		t.Fatal(err)
+	}
+	// Lost completion replies can be retried after a restart.
+	if err := restarted.CompleteMultipart(ctx, key, *state); err != nil {
+		t.Fatalf("idempotent completion: %v", err)
+	}
+	rc, err := restarted.Open(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	gotHash := sha256.New()
+	count, err := io.Copy(gotHash, rc)
+	expected := sha256.New()
+	_, _ = io.Copy(expected, io.LimitReader(zeroReader{}, size))
+	if err != nil || count != size || !bytes.Equal(gotHash.Sum(nil), expected.Sum(nil)) {
+		t.Fatalf("reassembly differs: size %d err %v", count, err)
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(b []byte) (int, error) { clear(b); return len(b), nil }
+
+func TestS3Stage_MultipartAbortAndLengthSignature(t *testing.T) {
+	cfg := testConfig(t)
+	ensureBucket(t, cfg)
+	ctx := context.Background()
+	store, err := s3stage.New(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "multipart-test/" + randHex(t, 8)
+	state, parts, _, err := store.PresignMultipart(ctx, key, 6<<20, 5<<20, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.AbortMultipart(ctx, key, *state)
+	signed, _ := url.Parse(parts[0].URL)
+	if !strings.Contains(signed.Query().Get("X-Amz-SignedHeaders"), "content-length") {
+		t.Fatal("part length is not signed")
+	}
+	req, _ := http.NewRequest(http.MethodPut, parts[0].URL, bytes.NewReader([]byte("wrong size")))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode/100 == 2 {
+		t.Fatal("accepted wrong-length part")
+	}
+	if err := store.AbortMultipart(ctx, key, *state); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AbortMultipart(ctx, key, *state); err != nil {
+		t.Fatalf("abort retry: %v", err)
+	}
+	if err := store.CompleteMultipart(ctx, key, *state); err == nil {
+		t.Fatal("completed aborted upload")
 	}
 }
